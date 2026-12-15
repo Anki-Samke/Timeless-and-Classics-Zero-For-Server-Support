@@ -35,17 +35,28 @@
 | `BedrockGunModel` | 静态附件类型快照，去掉每帧 lambda |
 | `ModernKineticGunItem` | 无 Lua 脚本时跳过脚本 API 构造 |
 
+## 仓库内容范围
+
+本仓库开源**源码、构建脚本与文档**。以下内容未包含，请自行从上游获取：
+
+- `src/main/resources/assets/tacz/custom/tacz_default_gun/` — 默认枪包素材（音效、贴图、模型），
+  遵循上游的 **CC BY-NC-ND 4.0**，不从本仓库重新分发。可从
+  [上游 TACZ](https://github.com/MCModderAnchor/TACZ) 的 `1.20.1` 分支获取后放回该目录。
+- `libs/` — 构建依赖 jar（Oculus、SimpleBedrockModel），从上游 release 或 Maven 获取。
+- `src/main/reserve repository/` — 建模源文件（bbmodel），不参与构建。
+
 ## 构建
 
-需要 JDK 17 与 Gradle（仓库自带 wrapper）：
+需要 JDK 17、Gradle（仓库自带 wrapper）以及上述枪包素材：
 
 ```bash
-./gradlew build --offline
+# 先把默认枪包素材放回 src/main/resources/assets/tacz/custom/tacz_default_gun/
+./gradlew build
 ```
 
 成品在 `build/libs/`。运行服务端需要 Forge 1.20.1-47.3.19 或更高。
 
-## 未包含
+## 未包含的功能改动
 
 本仓库不包含 mesh/poly_mesh 支持，也不修改伤害模型（不使用 hitscan、不接入 Bukkit）。
 枪口烟雾按上游原版行为保留。
