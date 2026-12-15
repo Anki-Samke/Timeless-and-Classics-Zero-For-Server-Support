@@ -1,0 +1,1002 @@
+package com.tacz.guns.entity;
+
+import com.google.common.collect.Lists;
+import com.tacz.guns.GunMod;
+import com.tacz.guns.api.DefaultAssets;
+import com.tacz.guns.api.GunProperties;
+import com.tacz.guns.api.GunProperty;
+import com.tacz.guns.api.entity.IGunOperator;
+import com.tacz.guns.api.entity.ITargetEntity;
+import com.tacz.guns.api.entity.KnockBackModifier;
+import com.tacz.guns.api.event.common.EntityHurtByGunEvent;
+import com.tacz.guns.api.event.common.EntityKillByGunEvent;
+import com.tacz.guns.api.event.server.AmmoHitBlockEvent;
+import com.tacz.guns.api.item.gun.AbstractGunItem;
+import com.tacz.guns.client.particle.AmmoParticleSpawner;
+import com.tacz.guns.config.common.AmmoConfig;
+import com.tacz.guns.config.sync.SyncConfig;
+import com.tacz.guns.entity.shooter.ShooterDataHolder;
+import com.tacz.guns.init.ModDamageTypes;
+import com.tacz.guns.network.NetworkHandler;
+import com.tacz.guns.network.message.ServerMessageBulletHitBlock;
+import com.tacz.guns.network.message.event.ServerMessageGunHurt;
+import com.tacz.guns.network.message.event.ServerMessageGunKill;
+import com.tacz.guns.resource.modifier.AttachmentCacheProperty;
+import com.tacz.guns.resource.modifier.custom.DamageModifier;
+import com.tacz.guns.resource.modifier.custom.ExplosionModifier;
+import com.tacz.guns.resource.modifier.custom.IgniteModifier;
+import com.tacz.guns.resource.pojo.data.gun.BulletData;
+import com.tacz.guns.resource.pojo.data.gun.ExplosionData;
+import com.tacz.guns.resource.pojo.data.gun.ExtraDamage.DistanceDamagePair;
+import com.tacz.guns.resource.pojo.data.gun.GunData;
+import com.tacz.guns.resource.pojo.data.gun.Ignite;
+import com.tacz.guns.util.CycleTaskHelper;
+import com.tacz.guns.util.EntityUtil;
+import com.tacz.guns.util.ExplodeUtil;
+import com.tacz.guns.util.TacHitResult;
+import com.tacz.guns.util.block.BlockRayTrace;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.particles.ParticleTypes;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.nbt.Tag;
+import net.minecraft.network.FriendlyByteBuf;
+import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.game.ClientGamePacketListener;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.tags.TagKey;
+import net.minecraft.util.Mth;
+import net.minecraft.util.RandomSource;
+import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.MobCategory;
+import net.minecraft.world.entity.projectile.Projectile;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.BaseFireBlock;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.phys.Vec3;
+import net.minecraftforge.api.distmarker.Dist;
+import net.minecraftforge.common.MinecraftForge;
+import net.minecraftforge.entity.IEntityAdditionalSpawnData;
+import net.minecraftforge.entity.PartEntity;
+import net.minecraftforge.fml.DistExecutor;
+import net.minecraftforge.fml.LogicalSide;
+import net.minecraftforge.network.NetworkHooks;
+import net.minecraftforge.network.PacketDistributor;
+import org.apache.commons.lang3.tuple.Pair;
+import org.jetbrains.annotations.ApiStatus;
+import org.jetbrains.annotations.Nullable;
+import org.joml.Vector2d;
+import org.joml.Vector3d;
+import org.joml.Vector3f;
+
+import java.util.*;
+
+import static com.tacz.guns.api.GunProperties.RuntimeOnly.*;
+import static com.tacz.guns.api.event.common.GunDamageSourcePart.ARMOR_PIERCING;
+import static com.tacz.guns.api.event.common.GunDamageSourcePart.NON_ARMOR_PIERCING;
+
+/**
+ * 动能武器打出的子弹实体。
+ */
+public class EntityKineticBullet extends Projectile implements IEntityAdditionalSpawnData {
+    public static final EntityType<EntityKineticBullet> TYPE = EntityType.Builder.<EntityKineticBullet>of(EntityKineticBullet::new, MobCategory.MISC).noSummon().noSave().fireImmune().sized(0.0625F, 0.0625F).clientTrackingRange(5).updateInterval(5).setShouldReceiveVelocityUpdates(false).build("bullet");
+    public static final TagKey<EntityType<?>> USE_MAGIC_DAMAGE_ON = TagKey.create(Registries.ENTITY_TYPE, new ResourceLocation("tacz:use_magic_damage_on"));
+    public static final TagKey<EntityType<?>> USE_VOID_DAMAGE_ON = TagKey.create(Registries.ENTITY_TYPE, new ResourceLocation("tacz:use_void_damage_on"));
+    public static final TagKey<EntityType<?>> PRETEND_MELEE_DAMAGE_ON = TagKey.create(Registries.ENTITY_TYPE, new ResourceLocation("tacz:pretend_melee_damage_on"));
+
+    /**
+     * 允许其他 mod 使用 persistent data（永久数据） 控制曳光弹的颜色和粗细。<p>
+     * 使用永久数据的好处是即使以后本类大改，使用了这个功能的其他 mod 也不会崩溃。<p>
+     * 下面两个字段是 persistent data 的 key。<p>
+     * 这个字段的值的类型是 int[4]。<p>
+     * <p>
+     * 使用例：
+     * <pre>{@code
+     *     bullet.getPersistentData().putIntArray(TRACER_COLOR_OVERRIDER_KEY, new int[]{255, 255, 255, 255});
+     * }</pre>
+     */
+    public static final String TRACER_COLOR_OVERRIDER_KEY = GunMod.MOD_ID + ":tracer_override";
+
+    /**
+     * 这个字段的值的类型是 float。
+     * 1 表示默认大小，0 表示 0 倍率粗细（不显示了）
+     */
+    public static final String TRACER_SIZE_OVERRIDER_KEY = GunMod.MOD_ID + ":tracer_size";
+
+    private static final ExplosionData DEFAULT_EXPLOSION_DATA = new ExplosionData(false, 0, 0, false, 30, false);
+
+    private ResourceLocation ammoId = DefaultAssets.EMPTY_AMMO_ID;
+    private int life = 200;
+    @Deprecated
+    private float speed = 1;
+    private float gravity = 0;
+    private float friction = 0.01F;
+    private LinkedList<DistanceDamagePair> damageAmount = Lists.newLinkedList();
+    private float distanceAmount = 0;
+    private float knockback = 0;
+    private boolean explosion = false;
+    private boolean igniteEntity = false;
+    private boolean igniteBlock = false;
+    private int igniteEntityTime = 2;
+    private float explosionDamage = 3;
+    private float explosionRadius = 3;
+    private int explosionDelayCount = Integer.MAX_VALUE;
+    private boolean explosionKnockback = false;
+    private boolean explosionDestroyBlock = false;
+    private float damageModifier = 1;
+    // 穿透数
+    private int pierce = 1;
+    // 初始位置
+    private Vec3 startPos;
+    // 曳光弹
+    private boolean isTracerAmmo;
+    // 以下几个是只对客户端有用的曳光弹数据
+    private float cameraXRot;
+    private float cameraYRot;
+    private Vector3f firstPersonRenderOffset;
+    // 发射的枪械 ID
+    private ResourceLocation gunId = DefaultAssets.EMPTY_GUN_ID;
+    // 枪械display ID
+    private ResourceLocation gunDisplayId = DefaultAssets.DEFAULT_GUN_DISPLAY_ID;
+    private float armorIgnore;
+    private float headShot;
+    private float shotDamageMultiplier = 1f;
+    /**
+     * 生成时解析出的「可修改属性」上下文。子弹生成后枪械与射手在同一 tick 内不会变化，
+     * 因此只需在这里判定一次，避免构造时十余个属性各自重复读 NBT、查询操作符。
+     */
+    @Nullable
+    private AbstractGunItem spawnGunItem;
+    @Nullable
+    private ItemStack spawnGunStack;
+    @Nullable
+    private ShooterDataHolder spawnDataHolder;
+    @Nullable
+    private LivingEntity spawnShooter;
+
+    public EntityKineticBullet(EntityType<? extends Projectile> type, Level worldIn) {
+        super(type, worldIn);
+    }
+
+    public EntityKineticBullet(EntityType<? extends Projectile> type, double x, double y, double z, Level worldIn) {
+        this(type, worldIn);
+        this.setPos(x, y, z);
+    }
+
+    public EntityKineticBullet(Level worldIn, LivingEntity throwerIn, ItemStack gunItem, ResourceLocation ammoId, ResourceLocation gunId,
+                               ResourceLocation gunDisplayId, boolean isTracerAmmo, GunData gunData, BulletData bulletData) {
+        this(TYPE, worldIn, throwerIn, gunItem, ammoId, gunId, gunDisplayId, isTracerAmmo, gunData, bulletData);
+    }
+
+    public EntityKineticBullet(Level worldIn, LivingEntity throwerIn, ItemStack gunItem, ResourceLocation ammoId, ResourceLocation gunId, boolean isTracerAmmo, GunData gunData, BulletData bulletData) {
+        this(TYPE, worldIn, throwerIn, gunItem, ammoId, gunId, DefaultAssets.DEFAULT_GUN_DISPLAY_ID, isTracerAmmo, gunData, bulletData);
+    }
+
+    protected EntityKineticBullet(EntityType<? extends Projectile> type, Level worldIn, LivingEntity throwerIn, ItemStack gunItem,
+                                  ResourceLocation ammoId, ResourceLocation gunId, ResourceLocation gunDisplayId,
+                                  boolean isTracerAmmo, GunData gunData, BulletData bulletData) {
+        this(type, throwerIn.getX(), throwerIn.getEyeY() - (double) 0.1F, throwerIn.getZ(), worldIn);
+        this.setOwner(throwerIn);
+        // gunId 提前赋值，以让 modifyProperty 可以在构造函数中运行
+        this.gunId = Objects.requireNonNullElse(gunId, DefaultAssets.EMPTY_GUN_ID);
+        AttachmentCacheProperty cacheProperty = Objects.requireNonNull(IGunOperator.fromLivingEntity(throwerIn).getCacheProperty());
+        // 提前解析属性修改上下文：原实现每个属性都会重新取主手物品并读一次枪械 ID
+        ItemStack heldGun = throwerIn.getMainHandItem();
+        if (heldGun.getItem() instanceof AbstractGunItem gunInterface && Objects.equals(this.gunId, gunInterface.getGunId(heldGun))) {
+            this.spawnGunItem = gunInterface;
+            this.spawnGunStack = heldGun;
+            this.spawnShooter = throwerIn;
+            this.spawnDataHolder = IGunOperator.fromLivingEntity(throwerIn).getDataHolder();
+        }
+        float armorIgnore = modifyOnSpawn(GunProperties.ARMOR_IGNORE, Float.class, cacheProperty.getCache(GunProperties.ARMOR_IGNORE));
+        float headshot = modifyOnSpawn(GunProperties.HEADSHOT_MULTIPLIER, Float.class, cacheProperty.getCache(GunProperties.HEADSHOT_MULTIPLIER));
+        float knockback = modifyOnSpawn(GunProperties.KNOCKBACK, Float.class, cacheProperty.getCache(GunProperties.KNOCKBACK));
+        this.armorIgnore = Mth.clamp(armorIgnore, 0f, 1f);
+        this.headShot = Math.max(headshot, 0f);
+        this.knockback = Math.max(knockback, 0f);
+        this.ammoId = Objects.requireNonNullElse(ammoId, DefaultAssets.EMPTY_AMMO_ID);
+        float lifeSecond = modifyOnSpawn(BULLET_LIFE, Float.class, bulletData.getLifeSecond());
+        this.life = Mth.clamp((int) (lifeSecond * 20), 1, Integer.MAX_VALUE);
+        // speed 字段是无效的，实际生效的速度是 shootOnce 里传给 doBulletSpread 的速度
+        this.gravity = Mth.clamp(modifyOnSpawn(BULLET_GRAVITY, Float.class, bulletData.getGravity()), 0f, Float.MAX_VALUE);
+        this.friction = Mth.clamp(modifyOnSpawn(BULLET_FRICTION, Float.class, bulletData.getFriction()), 0f, Float.MAX_VALUE);
+        // 点燃
+        Ignite ignite = cacheProperty.getCache(IgniteModifier.ID);
+        this.igniteEntity = modifyOnSpawn(IGNITE_ENTITY, Boolean.class, bulletData.getIgnite().isIgniteEntity() || ignite.isIgniteEntity());
+        this.igniteEntityTime = Math.max(modifyOnSpawn(IGNITE_ENTITY_TIME, Integer.class, bulletData.getIgniteEntityTime()), 0);
+        this.igniteBlock = modifyOnSpawn(IGNITE_BLOCK, Boolean.class, bulletData.getIgnite().isIgniteBlock() || ignite.isIgniteBlock());
+        this.damageAmount = cacheProperty.getCache(DamageModifier.ID);
+        this.distanceAmount = modifyOnSpawn(GunProperties.EFFECTIVE_RANGE, Float.class, cacheProperty.getCache(GunProperties.EFFECTIVE_RANGE));
+        int pierce = modifyOnSpawn(GunProperties.PIERCE, Integer.class, cacheProperty.getCache(GunProperties.PIERCE));
+        this.pierce = Mth.clamp(pierce, 1, Integer.MAX_VALUE);
+        ExplosionData explosionData = Objects.requireNonNullElse(cacheProperty.getCache(ExplosionModifier.ID), DEFAULT_EXPLOSION_DATA);
+        this.explosion = modifyOnSpawn(EXPLODE_ENABLED, Boolean.class, explosionData.isExplode());
+        if (this.explosion) {
+            var explosionDamage = modifyOnSpawn(EXPLOSION_DAMAGE, Float.class, explosionData.getDamage());
+            var explosionRadius = modifyOnSpawn(EXPLOSION_RADIUS, Float.class, explosionData.getRadius());
+            this.explosionDamage = (float) Mth.clamp(explosionDamage * SyncConfig.DAMAGE_BASE_MULTIPLIER.get(), 0, Float.MAX_VALUE);
+            this.explosionRadius = Mth.clamp(explosionRadius, 0, Float.MAX_VALUE);
+            this.explosionKnockback = modifyOnSpawn(EXPLOSION_KNOCKBACK, Boolean.class, explosionData.isKnockback());
+            // 防止越界，提前判定
+            int delayTickCount = (int) (modifyOnSpawn(EXPLOSION_DELAY, Float.class, explosionData.getDelay()) * 20);
+            if (delayTickCount < 0) {
+                delayTickCount = Integer.MAX_VALUE;
+            }
+            // 配置文件关闭爆炸后忽略脚本对爆炸是否破坏方块的修改
+            this.explosionDestroyBlock = AmmoConfig.EXPLOSIVE_AMMO_DESTROYS_BLOCK.get() && modifyOnSpawn(EXPLOSION_DESTROYS_BLOCK, Boolean.class, explosionData.isDestroyBlock());
+            this.explosionDelayCount = Math.max(delayTickCount, 1);
+        }
+        // 子弹初始位置重置
+        double posX = throwerIn.xOld + (throwerIn.getX() - throwerIn.xOld) / 2.0;
+        double posY = throwerIn.yOld + (throwerIn.getY() - throwerIn.yOld) / 2.0 + throwerIn.getEyeHeight();
+        double posZ = throwerIn.zOld + (throwerIn.getZ() - throwerIn.zOld) / 2.0;
+        this.setPos(posX, posY, posZ);
+        this.startPos = this.position();
+        this.isTracerAmmo = isTracerAmmo;
+        this.gunDisplayId = Objects.requireNonNullElse(gunDisplayId, DefaultAssets.DEFAULT_GUN_DISPLAY_ID);
+    }
+
+    @ApiStatus.Internal
+    public void applyShotgunDamageSpread(int bulletCount) {
+        // 霰弹情况，每个伤害要扣去
+        if (bulletCount > 1) {
+            this.damageModifier = 1f / bulletCount;
+        }
+    }
+
+    @ApiStatus.Internal
+    public void setShotDamageMultiplier(float multiplier) {
+        this.shotDamageMultiplier = Math.max(multiplier, 0f);
+    }
+
+    @Override
+    protected void defineSynchedData() {
+    }
+
+    @Override
+    public void tick() {
+        super.tick();
+        // 调用 TaC 子弹服务器事件
+        this.onBulletTick();
+        Level level = this.level();
+        // 粒子效果
+        if (level.isClientSide) {
+            DistExecutor.unsafeRunWhenOn(Dist.CLIENT, () -> () -> AmmoParticleSpawner.addParticle(this));
+        }
+        // 子弹模型的旋转与抛物线
+        Vec3 movement = this.getDeltaMovement();
+        double x = movement.x;
+        double y = movement.y;
+        double z = movement.z;
+        double distance = movement.horizontalDistance();
+        this.setYRot((float) Math.toDegrees(Mth.atan2(x, z)));
+        this.setXRot((float) Math.toDegrees(Mth.atan2(y, distance)));
+        // 子弹初始的朝向设置
+        if (this.xRotO == 0.0F && this.yRotO == 0.0F) {
+            this.yRotO = this.getYRot();
+            this.xRotO = this.getXRot();
+        }
+        // 子弹运动时的旋转（不包含自转）
+        this.setXRot(lerpRotation(this.xRotO, this.getXRot()));
+        this.setYRot(lerpRotation(this.yRotO, this.getYRot()));
+        // 子弹位置更新
+        this.advanceMotion();
+    }
+
+    /**
+     * 只推进位移、重力、阻力与寿命，不做渲染用的朝向插值。
+     * <p>
+     * 实体 tick 与 hitscan 分段模拟共用这一份实现，保证两条路径的弹道逐位一致。
+     */
+    private void advanceMotion() {
+        Level level = this.level();
+        Vec3 movement = this.getDeltaMovement();
+        double x = movement.x;
+        double y = movement.y;
+        double z = movement.z;
+        // 子弹位置更新
+        double nextPosX = this.getX() + x;
+        double nextPosY = this.getY() + y;
+        double nextPosZ = this.getZ() + z;
+        this.setPos(nextPosX, nextPosY, nextPosZ);
+        float friction = this.friction;
+        float gravity = this.gravity;
+        // 子弹入水后的调整
+        if (this.isInWater()) {
+            if (level.isClientSide) {
+                for (int i = 0; i < 4; i++) {
+                    level.addParticle(ParticleTypes.BUBBLE, nextPosX - x * 0.25F, nextPosY - y * 0.25F, nextPosZ - z * 0.25F, x, y, z);
+                }
+            }
+            // 在水中的阻力
+            friction = 0.4F;
+            gravity *= 0.6F;
+        }
+        // 重力与阻力更新速度状态（等价于先 scale 再 add，但省去两个 Vec3 分配）
+        double drag = 1 - friction;
+        this.setDeltaMovement(movement.x * drag, movement.y * drag - gravity, movement.z * drag);
+        // 子弹生命结束
+        if (this.tickCount >= this.life - 1) {
+            this.discard();
+        }
+    }
+
+    // 子弹的逻辑处理
+    protected void onBulletTick() {
+        // 服务器端子弹逻辑
+        if (!this.level().isClientSide()) {
+            // 延迟爆炸判定
+            if (this.explosion) {
+                if (this.explosionDelayCount > 0) {
+                    this.explosionDelayCount--;
+                } else {
+                    ExplodeUtil.createExplosion(this.getOwner(), this, this.explosionDamage, this.explosionRadius, this.explosionKnockback, this.explosionDestroyBlock, this.position());
+                    // 爆炸直接结束不留弹孔，不处理之后的逻辑
+                    this.discard();
+                    return;
+                }
+            }
+            // 子弹在 tick 起始的位置
+            Vec3 startVec = this.position();
+            // 子弹在 tick 结束的位置
+            Vec3 endVec = startVec.add(this.getDeltaMovement());
+            // 子弹的碰撞检测（COLLIDER + 无流体，走 BlockRayTrace 的快速路径）
+            BlockHitResult resultB = BlockRayTrace.rayTraceBlocks(this.level(), startVec, endVec);
+            if (resultB.getType() != HitResult.Type.MISS) {
+                // 子弹击中方块时，设置击中方块的位置为子弹的结束位置
+                endVec = resultB.getLocation();
+            }
+
+            List<EntityResult> hitEntities = null;
+            // 子弹的击中检测，穿透为 1 或者爆炸类弹药限制为一个实体穿透判定
+            if (this.pierce <= 1 || this.explosion) {
+                EntityResult entityResult = EntityUtil.findEntityOnPath(this, startVec, endVec);
+                // 将单个命中是实体创建为单个内容的 list
+                if (entityResult != null) {
+                    hitEntities = Collections.singletonList(entityResult);
+                }
+            } else {
+                hitEntities = EntityUtil.findEntitiesOnPath(this, startVec, endVec);
+            }
+            // 当子弹击中实体时，进行被命中的实体读取
+            if (hitEntities != null && !hitEntities.isEmpty()) {
+                EntityResult[] hitEntityResult = hitEntities.toArray(new EntityResult[0]);
+                // 对被命中的实体进行排序，按照距离子弹发射位置的距离进行升序排序
+                for (int i = 0; (i < this.pierce || i < 1) && i < (hitEntityResult.length - 1); i++) {
+                    int k = i;
+                    for (int j = i + 1; j < hitEntityResult.length; j++) {
+                        if (hitEntityResult[j].hitVec.distanceTo(startVec) < hitEntityResult[k].hitVec.distanceTo(startVec)) {
+                            k = j;
+                        }
+                    }
+                    EntityResult t = hitEntityResult[i];
+                    hitEntityResult[i] = hitEntityResult[k];
+                    hitEntityResult[k] = t;
+                }
+                for (EntityResult entityResult : hitEntityResult) {
+                    TacHitResult tacHitResult = new TacHitResult(entityResult);
+                    this.onHitEntity(tacHitResult, startVec, endVec);
+                    this.pierce--;
+                    if (this.pierce < 1 || this.explosion) {
+                        // 子弹已经穿透所有实体，结束子弹的飞行
+                        this.discard();
+                        return;
+                    }
+                }
+            }
+            this.onHitBlock(resultB, startVec, endVec);
+        }
+    }
+
+    /**
+     * 服务端瞬时命中结算。
+     * <p>
+     * 本实例<b>不会</b>被加入世界，只作为一次性的弹道求解器：开火同一 tick 内算完整条弹道并结算命中，
+     * 因此不产生实体注册、tick 调度、区块实体存储、跟踪同步与客户端渲染开销。
+     * <p>
+     * 子弹的所有伤害语义（穿甲拆分、爆头倍率、穿透顺序、点燃、爆炸、弹孔与命中提示包）
+     * 仍然走本类原有的 {@link #onHitEntity} / {@link #onHitBlock}，不做任何重新实现。
+     */
+    @ApiStatus.Internal
+    public void resolveInstantHit() {
+        if (this.level().isClientSide) {
+            // 端侧不参与判定；服务端会把命中效果与命中提示包同步过来
+            return;
+        }
+        if (AmmoConfig.HITSCAN_BALLISTIC_TRAJECTORY.get()) {
+            this.resolveBallisticTrajectory();
+        } else {
+            this.resolveStraightTrajectory();
+        }
+    }
+
+    /**
+     * 分段模式：在当 tick 内把整条弹道按每一 tick 一步跑完。
+     * 与实体模式逐步等价（含重力下坠、阻力衰减、入水减速、定时爆炸），代价是每步一次射线与实体检索。
+     */
+    private void resolveBallisticTrajectory() {
+        int maxSteps = Math.max(this.life, 1);
+        for (int step = 0; step < maxSteps; step++) {
+            this.tickCount++;
+            this.onBulletTick();
+            if (this.isRemoved()) {
+                return;
+            }
+            this.advanceMotion();
+            if (this.isRemoved()) {
+                return;
+            }
+        }
+        this.discard();
+    }
+
+    /**
+     * 直线模式：整条弹道退化为一条射线，只做 1 次方块追踪 + 1 次实体检索。
+     * 这是开销最低的路径，代价是不再有飞行时间与重力下坠。
+     */
+    private void resolveStraightTrajectory() {
+        Vec3 direction = this.getDeltaMovement();
+        double stepLength = direction.length();
+        if (stepLength < 1.0E-6D) {
+            this.discard();
+            return;
+        }
+        double range = this.computeFlightRange(stepLength);
+        Vec3 startVec = this.position();
+        Vec3 endVec = startVec.add(direction.scale(range / stepLength));
+
+        // 方块遮挡只查一次，并把实体检索长度截断到方块命中点
+        BlockHitResult blockHit = BlockRayTrace.rayTraceBlocks(this.level(), startVec, endVec);
+        boolean hitBlock = blockHit.getType() != HitResult.Type.MISS;
+        Vec3 searchEnd = hitBlock ? blockHit.getLocation() : endVec;
+
+        // 穿透 <= 1 或爆炸弹沿用「只取最近一个目标」的原语义
+        boolean singleTarget = this.pierce <= 1 || this.explosion;
+        List<EntityResult> hits = EntityUtil.findEntitiesOnRaySegmented(this, startVec, searchEnd, singleTarget);
+        int pierceLeft = this.pierce;
+        for (EntityResult entityResult : hits) {
+            this.onHitEntity(new TacHitResult(entityResult), startVec, endVec);
+            pierceLeft--;
+            if (pierceLeft < 1 || this.explosion) {
+                this.discard();
+                return;
+            }
+        }
+
+        if (hitBlock) {
+            this.onHitBlock(blockHit, startVec, endVec);
+            return;
+        }
+        // 全程未命中：定时引信弹药在原弹道末端引爆
+        if (this.explosion) {
+            this.scheduleDelayedExplosion(endVec);
+        }
+        this.discard();
+    }
+
+    /**
+     * 与逐 tick 推进等价的总射程：每 tick 位移按 {@code (1 - friction)} 衰减，总路程为等比数列求和。
+     * 结果按配置上限截断，避免极端寿命配置让包围盒退化。
+     */
+    private double computeFlightRange(double firstStepLength) {
+        int ticks = Math.max(this.life, 1);
+        // 阻力大于 1 时原逻辑会让速度反向，这里按完全制动处理，只影响射程估计
+        double drag = Mth.clamp(1.0D - this.friction, 0.0D, 1.0D);
+        double range;
+        if (Math.abs(drag - 1.0D) < 1.0E-6D) {
+            range = firstStepLength * ticks;
+        } else {
+            range = firstStepLength * (1.0D - Math.pow(drag, ticks)) / (1.0D - drag);
+        }
+        if (!Double.isFinite(range)) {
+            // 极长寿命 + 零阻力会让乘法溢出，交给上限截断
+            range = Double.MAX_VALUE;
+        } else if (range <= 0) {
+            range = firstStepLength;
+        }
+        return Math.min(range, AmmoConfig.HITSCAN_MAX_RANGE.get());
+    }
+
+    /**
+     * 空中引爆：原逻辑由子弹每 tick 递减 {@code explosionDelayCount} 实现，
+     * hitscan 没有飞行过程，改为在命中点按原延迟调度一次爆炸。
+     */
+    private void scheduleDelayedExplosion(Vec3 pos) {
+        int delayTicks = this.explosionDelayCount;
+        Runnable explode = () -> ExplodeUtil.createExplosion(this.getOwner(), this, this.explosionDamage,
+                this.explosionRadius, this.explosionKnockback, this.explosionDestroyBlock, pos);
+        if (delayTicks <= 1) {
+            explode.run();
+            return;
+        }
+        // 与原逻辑一致：爆炸延迟来自数据包，最多按 1 分钟截断，避免异常值长期驻留任务表
+        long delayMs = Math.min(delayTicks, 20L * 60L) * 50L;
+        CycleTaskHelper.addCycleTask(() -> {
+            explode.run();
+            return false;
+        }, delayMs, 50L, 1);
+    }
+
+    public void shoot(double pitch, double yaw, float pVelocity, Vector2d vector2d) {
+        Vector3d left = new Vector3d(vector2d.x, vector2d.y, 8);
+
+        left.rotateX(pitch * Mth.DEG_TO_RAD);
+        left.rotateY(-yaw * Mth.DEG_TO_RAD);
+
+        Vec3 vec3 = new Vec3(left.x, left.y, left.z).normalize().scale(pVelocity);
+
+        this.setDeltaMovement(vec3.x, vec3.y, vec3.z);
+        double d0 = vec3.horizontalDistance();
+        this.setYRot((float)(Mth.atan2(vec3.x, vec3.z) * (double)(180F / (float)Math.PI)));
+        this.setXRot((float)(Mth.atan2(vec3.y, d0) * (double)(180F / (float)Math.PI)));
+        this.yRotO = this.getYRot();
+        this.xRotO = this.getXRot();
+    }
+
+    public void shootFromRotation(Entity pShooter, float pX, float pY, float pZ, float pVelocity, Vector2d vector2d) {
+        this.shoot(pX, pY, pVelocity, vector2d);
+        Vec3 vec3 = pShooter.getDeltaMovement();
+        this.setDeltaMovement(this.getDeltaMovement().add(vec3.x, pShooter.onGround() ? 0.0D : vec3.y, vec3.z));
+    }
+
+    public record MaybeMultipartEntity(
+            Entity hitPart,
+            Entity core
+    ) {
+        public static MaybeMultipartEntity of(Entity hitPart) {
+            var core = (hitPart instanceof PartEntity<?> part)
+                    ? part.getParent()
+                    : hitPart;
+            return new MaybeMultipartEntity(hitPart, core);
+        }
+    }
+
+    protected void onHitEntity(TacHitResult result, Vec3 startVec, Vec3 endVec) {
+        if (EntityUtil.isBulletDamageIgnored(result.getEntity())) {
+            return;
+        }
+        if (result.getEntity() instanceof ITargetEntity targetEntity) {
+            DamageSource source = this.damageSources().thrown(this, this.getOwner());
+            targetEntity.onProjectileHit(this, result, source, this.getDamage(result.getLocation()));
+            // 打靶直接返回
+            return;
+        }
+        // 获取Pre事件必要的信息
+        Entity entity = result.getEntity();
+        @Nullable Entity owner = this.getOwner();
+        // 攻击者
+        LivingEntity attacker = owner instanceof LivingEntity ? (LivingEntity) owner : null;
+        var sources = createDamageSources(MaybeMultipartEntity.of(entity));
+        boolean headshot = result.isHeadshot();
+        float damage = this.getDamage(result.getLocation());
+        float headShotMultiplier = Math.max(this.headShot, 0);
+        ResourceLocation newGunId = this.gunId;
+        // 默认不发布 TACZ 自定义伤害事件：伤害只经过原版 hurt 管线，
+        // 混合端据此产生标准的 Bukkit EntityDamageEvent。
+        if (AmmoConfig.HITSCAN_USE_TACZ_DAMAGE_EVENTS.get()) {
+            // 发布Pre事件
+            var preEvent = new EntityHurtByGunEvent.Pre(this, entity, attacker, this.gunId, this.gunDisplayId, damage, sources, headshot, headShotMultiplier, LogicalSide.SERVER);
+            var cancelled = MinecraftForge.EVENT_BUS.post(preEvent);
+            if (cancelled) {
+                return;
+            }
+            // 刷新由Pre事件修改后的参数
+            entity = preEvent.getHurtEntity();
+            if (entity == null || EntityUtil.isBulletDamageIgnored(entity)) {
+                return;
+            }
+            attacker = preEvent.getAttacker();
+            newGunId = preEvent.getGunId();
+            damage = preEvent.getBaseAmount();
+            sources = Pair.of(preEvent.getDamageSource(NON_ARMOR_PIERCING), preEvent.getDamageSource(ARMOR_PIERCING));
+            headshot = preEvent.isHeadShot();
+            headShotMultiplier = preEvent.getHeadshotMultiplier();
+        }
+        // 受击目标
+        var parts = MaybeMultipartEntity.of(entity);
+        // 点燃
+        if (this.igniteEntity && AmmoConfig.IGNITE_ENTITY.get()) {
+            entity.setSecondsOnFire(this.igniteEntityTime);
+            // 给予粒子效果
+            if (this.level() instanceof ServerLevel serverLevel) {
+                serverLevel.sendParticles(ParticleTypes.LAVA, entity.getX(), entity.getY() + entity.getEyeHeight(), entity.getZ(), 1, 0, 0, 0, 0);
+            }
+        }
+        // TODO 暴击判定（不是爆头）暴击判定内部逻辑，需要输出一个是否暴击的 flag
+        if (headshot) {
+            // 默认爆头伤害是 1x
+            damage *= headShotMultiplier;
+        }
+        // 对 LivingEntity 进行击退强度的自定义
+        if (parts.core() instanceof LivingEntity livingCore) {
+            // 取消击退效果，设定自己的击退强度
+            KnockBackModifier modifier = KnockBackModifier.fromLivingEntity(livingCore);
+            modifier.setKnockBackStrength(this.knockback);
+            // 创建伤害
+            tacAttackEntity(parts, damage, sources);
+            // 恢复原位
+            modifier.resetKnockBackStrength();
+        } else {
+            // 创建伤害
+            tacAttackEntity(parts, damage, sources);
+        }
+        // 爆炸逻辑
+        if (this.explosion) {
+            // 取消无敌时间
+            parts.core().invulnerableTime = 0;
+            ExplodeUtil.createExplosion(this.getOwner(), this, this.explosionDamage, this.explosionRadius, this.explosionKnockback, this.explosionDestroyBlock, result.getLocation());
+        }
+        // 只对 LivingEntity 执行击杀判定
+        if (parts.core() instanceof LivingEntity livingCore) {
+            // 事件同步，从服务端到客户端
+            if (!level().isClientSide) {
+                int attackerId = attacker == null ? 0 : attacker.getId();
+                boolean useTaczEvents = AmmoConfig.HITSCAN_USE_TACZ_DAMAGE_EVENTS.get();
+                // 如果生物死了
+                if (livingCore.isDeadOrDying()) {
+                    if (useTaczEvents) {
+                        MinecraftForge.EVENT_BUS.post(new EntityKillByGunEvent(this, livingCore, attacker, newGunId, gunDisplayId, damage, sources, headshot, headShotMultiplier, LogicalSide.SERVER));
+                    }
+                    // 这个包不是伤害事件，而是给客户端画命中/击杀提示与播放音效用的，保留
+                    sendFeedback(new ServerMessageGunKill(getId(), livingCore.getId(), attackerId, newGunId, gunDisplayId, damage, headshot, headShotMultiplier), attacker, livingCore);
+                } else {
+                    if (useTaczEvents) {
+                        MinecraftForge.EVENT_BUS.post(new EntityHurtByGunEvent.Post(this, livingCore, attacker, newGunId, gunDisplayId, damage, sources, headshot, headShotMultiplier, LogicalSide.SERVER));
+                    }
+                    sendFeedback(new ServerMessageGunHurt(getId(), livingCore.getId(), attackerId, newGunId, gunDisplayId, damage, headshot, headShotMultiplier), attacker, livingCore);
+                }
+            }
+        }
+    }
+
+    /**
+     * 命中 / 击杀反馈包只对两类客户端有意义：
+     * <ul>
+     *   <li>攻击者：画命中标记（准心反馈）与播放命中 / 击杀音效</li>
+     *   <li>被击者：读取枪械的 {@code hurtBobTweakMultiplier} 调整受伤镜头晃动</li>
+     * </ul>
+     * 其余客户端收到包后，{@code ClientHitMark} 与 {@code PlayerHurtByGunEvent} 都会因为
+     * attacker / hurtEntity 与本地玩家不匹配而直接 return，事件总线那次 post 是纯开销。
+     * 因此原实现的全维度广播在 N 人服务器上是每发命中 O(N)、而有效接收者恒为 2 个。
+     */
+    private void sendFeedback(Object message, @Nullable LivingEntity attacker, Entity victim) {
+        if (AmmoConfig.BROADCAST_GUN_FEEDBACK_TO_DIMENSION.get()) {
+            NetworkHandler.sendToDimension(message, victim);
+            return;
+        }
+        if (attacker instanceof ServerPlayer serverAttacker) {
+            NetworkHandler.sendToClientPlayer(message, serverAttacker);
+        }
+        if (victim instanceof ServerPlayer serverVictim && serverVictim != attacker) {
+            NetworkHandler.sendToClientPlayer(message, serverVictim);
+        }
+    }
+
+    protected void onHitBlock(BlockHitResult result, Vec3 startVec, Vec3 endVec) {
+        if (result.getType() == HitResult.Type.MISS) {
+            return;
+        }
+        BlockPos pos = result.getBlockPos();
+        Vec3 hitVec = result.getLocation();
+        // 触发事件
+        // 提前触发事件以让事件可以取消原版的命中行为（例如敲钟，打倒靶子等）
+        if (MinecraftForge.EVENT_BUS.post(new AmmoHitBlockEvent(this.level(), result, this.level().getBlockState(pos), this))) {
+            return;
+        }
+        super.onHitBlock(result);
+        // 爆炸
+        if (this.explosion) {
+            ExplodeUtil.createExplosion(this.getOwner(), this, this.explosionDamage, this.explosionRadius, this.explosionKnockback, this.explosionDestroyBlock, hitVec);
+            // 爆炸直接结束不留弹孔，不处理之后的逻辑
+            this.discard();
+            return;
+        }
+        // 弹孔与点燃特效
+        if (this.level() instanceof ServerLevel serverLevel) {
+            ServerMessageBulletHitBlock message = new ServerMessageBulletHitBlock(hitVec, result.getDirection(), result.getBlockPos(), this.ammoId.toString(), this.gunId.toString(), this.gunDisplayId.toString(), this.igniteEntity);
+            sendBulletHitBlockEffect(serverLevel, message, hitVec, this.getOwner());
+            if (this.igniteBlock) {
+                serverLevel.sendParticles(ParticleTypes.LAVA, hitVec.x, hitVec.y, hitVec.z, 1, 0, 0, 0, 0);
+            }
+        }
+        if (this.igniteBlock && AmmoConfig.IGNITE_BLOCK.get()) {
+            BlockPos offsetPos = pos.relative(result.getDirection());
+            if (BaseFireBlock.canBePlacedAt(this.level(), offsetPos, result.getDirection())) {
+                BlockState fireState = BaseFireBlock.getState(this.level(), offsetPos);
+                this.level().setBlock(offsetPos, fireState, Block.UPDATE_ALL_IMMEDIATE);
+                ((ServerLevel) this.level()).sendParticles(ParticleTypes.LAVA, hitVec.x - 1.0 + this.random.nextDouble() * 2.0, hitVec.y, hitVec.z - 1.0 + this.random.nextDouble() * 2.0, 4, 0, 0, 0, 0);
+            }
+        }
+        this.discard();
+    }
+
+    private static void sendBulletHitBlockEffect(ServerLevel serverLevel, ServerMessageBulletHitBlock message, Vec3 hitVec, @Nullable Entity owner) {
+        int maxDistance = SyncConfig.BULLET_HIT_BLOCK_EFFECT_SEND_DISTANCE.get();
+        double maxDistanceSqr = (double) maxDistance * (double) maxDistance;
+        for (ServerPlayer player : serverLevel.players()) {
+            if (maxDistance > 0 && player != owner && player.distanceToSqr(hitVec) > maxDistanceSqr) {
+                continue;
+            }
+            NetworkHandler.CHANNEL.send(PacketDistributor.PLAYER.with(() -> player), message);
+        }
+    }
+
+    // 根据距离进行伤害衰减设计
+    public float getDamage(Vec3 hitVec) {
+        // 如果忘记写最大值，那我就直接认为你伤害为 0
+        float base = 0;
+        // 遍历进行判断
+        double playerDistance = hitVec.distanceTo(this.startPos);
+        if (!this.damageAmount.isEmpty()) {
+            // 首段的距离会被替换成有效射程，循环内先取一次，避免每个伤害段都重新取链表首元素
+            float firstDistance = this.damageAmount.getFirst().getDistance();
+            for (DistanceDamagePair pair : this.damageAmount) {
+                float effectiveDistance = firstDistance == pair.getDistance() ? this.distanceAmount : pair.getDistance();
+                if (playerDistance < effectiveDistance) {
+                    float damage = pair.getDamage();
+                    base = Math.max(damage * this.damageModifier, 0F);
+                    break;
+                }
+            }
+        }
+        // 让脚本修改枪械伤害
+        float modifiedDamage = modifyProperty(GunProperties.DAMAGE, Float.class, base);
+        return Math.max(modifiedDamage * this.shotDamageMultiplier, 0F);
+    }
+
+    private <T> T modifyOnSpawn(GunProperty<?> prop, Class<T> type, T original) {
+        return modifyOnSpawn(prop.name(), type, original);
+    }
+
+    /**
+     * 构造阶段使用的属性修改：复用构造时已解析好的枪械 / 射手 / 状态数据，
+     * 守卫条件与 {@link #modifyProperty(String, Class, Object)} 完全一致，只是不再重复求值。
+     */
+    private <T> T modifyOnSpawn(String id, Class<T> type, T original) {
+        if (this.spawnGunItem == null) {
+            return original;
+        }
+        return this.spawnGunItem.modifyProperty(this.spawnDataHolder, this.spawnGunStack, this.spawnShooter, id, type, original);
+    }
+
+    /**
+     * @since 1.1.7
+     */
+    private <T> T modifyProperty(GunProperty<?> prop, Class<T> type, T original) {
+        return modifyProperty(prop.name(), type, original);
+    }
+
+    /**
+     * @since 1.1.7
+     */
+    private <T> T modifyProperty(String id, Class<T> type, T original) {
+        if (getOwner() instanceof LivingEntity shooter) {
+            ItemStack gun = shooter.getMainHandItem();
+            if (gun.getItem() instanceof AbstractGunItem gunInterface && Objects.equals(this.gunId, gunInterface.getGunId(gun))) {
+                ShooterDataHolder dataHolder = IGunOperator.fromLivingEntity(shooter).getDataHolder();
+                return gunInterface.modifyProperty(dataHolder, gun, shooter, id, type, original);
+            }
+        }
+        return original;
+    }
+
+    /**
+     * @return Pair<非穿甲伤害源，穿甲伤害源>
+     */
+    private Pair<DamageSource, DamageSource> createDamageSources(MaybeMultipartEntity parts) {
+        DamageSource source1, source2;
+        var hitPartType = parts.hitPart().getType();
+        var directCause = hitPartType.is(PRETEND_MELEE_DAMAGE_ON) ? this.getOwner() : this;
+        // 给末影人造成伤害
+        if (hitPartType.is(USE_MAGIC_DAMAGE_ON)) {
+            source1 = source2 = this.damageSources().indirectMagic(this, getOwner());
+        } else if (hitPartType.is(USE_VOID_DAMAGE_ON)) {
+            source1 = ModDamageTypes.Sources.bulletVoid(this.level().registryAccess(), directCause, this.getOwner(), false);
+            source2 = ModDamageTypes.Sources.bulletVoid(this.level().registryAccess(), directCause, this.getOwner(), true);
+        } else {
+            source1 = ModDamageTypes.Sources.bullet(this.level().registryAccess(), directCause, this.getOwner(), false);
+            source2 = ModDamageTypes.Sources.bullet(this.level().registryAccess(), directCause, this.getOwner(), true);
+        }
+        return Pair.of(source1, source2);
+    }
+
+    private void tacAttackEntity(MaybeMultipartEntity parts, float damage, Pair<DamageSource, DamageSource> sources) {
+        var source1 = sources.getLeft();
+        var source2 = sources.getRight();
+        // 穿甲伤害和普通伤害的比例计算
+        float armorDamagePercent = Mth.clamp(this.armorIgnore, 0.0F, 1.0F);
+        float normalDamagePercent = 1 - armorDamagePercent;
+        // 取消无敌时间
+        parts.core().invulnerableTime = 0;
+        // 普通伤害
+        parts.hitPart().hurt(source1, damage * normalDamagePercent);
+        // 取消无敌时间
+        parts.core().invulnerableTime = 0;
+        // 穿甲伤害
+        parts.hitPart().hurt(source2, damage * armorDamagePercent);
+    }
+
+    @Override
+    public Packet<ClientGamePacketListener> getAddEntityPacket() {
+        return NetworkHooks.getEntitySpawningPacket(this);
+    }
+
+    @Override
+    public void writeSpawnData(FriendlyByteBuf buffer) {
+        buffer.writeFloat(getXRot());
+        buffer.writeFloat(getYRot());
+        buffer.writeDouble(getDeltaMovement().x);
+        buffer.writeDouble(getDeltaMovement().y);
+        buffer.writeDouble(getDeltaMovement().z);
+        Entity entity = getOwner();
+        buffer.writeInt(entity != null ? entity.getId() : 0);
+        buffer.writeResourceLocation(Objects.requireNonNullElse(this.ammoId, DefaultAssets.EMPTY_AMMO_ID));
+        buffer.writeFloat(this.gravity);
+        buffer.writeBoolean(this.explosion);
+        buffer.writeBoolean(this.igniteEntity);
+        buffer.writeBoolean(this.igniteBlock);
+        buffer.writeFloat(this.explosionRadius);
+        buffer.writeFloat(this.explosionDamage);
+        buffer.writeInt(this.life);
+        buffer.writeFloat(this.speed);
+        buffer.writeFloat(this.friction);
+        buffer.writeInt(this.pierce);
+        buffer.writeBoolean(this.isTracerAmmo);
+        buffer.writeResourceLocation(Objects.requireNonNullElse(this.gunId, DefaultAssets.EMPTY_GUN_ID));
+        buffer.writeResourceLocation(Objects.requireNonNullElse(this.gunDisplayId, DefaultAssets.DEFAULT_GUN_DISPLAY_ID));
+    }
+
+    @Override
+    public void readSpawnData(FriendlyByteBuf additionalData) {
+        setXRot(additionalData.readFloat());
+        setYRot(additionalData.readFloat());
+        setDeltaMovement(additionalData.readDouble(), additionalData.readDouble(), additionalData.readDouble());
+        Entity entity = this.level().getEntity(additionalData.readInt());
+        if (entity != null) {
+            this.setOwner(entity);
+        }
+        this.ammoId = additionalData.readResourceLocation();
+        this.gravity = additionalData.readFloat();
+        this.explosion = additionalData.readBoolean();
+        this.igniteEntity = additionalData.readBoolean();
+        this.igniteBlock = additionalData.readBoolean();
+        this.explosionRadius = additionalData.readFloat();
+        this.explosionDamage = additionalData.readFloat();
+        this.life = additionalData.readInt();
+        this.speed = additionalData.readFloat();
+        this.friction = additionalData.readFloat();
+        this.pierce = additionalData.readInt();
+        this.isTracerAmmo = additionalData.readBoolean();
+        this.gunId = additionalData.readResourceLocation();
+        this.gunDisplayId = additionalData.readResourceLocation();
+    }
+
+    public ResourceLocation getAmmoId() {
+        return ammoId;
+    }
+
+    public ResourceLocation getGunId() {
+        return gunId;
+    }
+
+    public ResourceLocation getGunDisplayId() {
+        return gunDisplayId;
+    }
+
+    public boolean isTracerAmmo() {
+        return isTracerAmmo;
+    }
+
+    public RandomSource getRandom() {
+        return this.random;
+    }
+
+    public float getCameraYRot() {
+        return cameraYRot;
+    }
+
+    public void setCameraYRot(float cameraYRot) {
+        this.cameraYRot = cameraYRot;
+    }
+
+    public float getCameraXRot() {
+        return cameraXRot;
+    }
+
+    public void setCameraXRot(float cameraXRot) {
+        this.cameraXRot = cameraXRot;
+    }
+
+    public Vector3f getFirstPersonRenderOffset() {
+        return firstPersonRenderOffset;
+    }
+
+    public void setFirstPersonRenderOffset(Vector3f originRenderOffset) {
+        this.firstPersonRenderOffset = originRenderOffset;
+    }
+
+    public Optional<float[]> getTracerColorOverride() {
+        var pd = getPersistentData();
+        if (!pd.contains(TRACER_COLOR_OVERRIDER_KEY, Tag.TAG_INT_ARRAY)) {
+            return Optional.empty();
+        } else {
+            var ints = pd.getIntArray(TRACER_COLOR_OVERRIDER_KEY);
+            // 请避免使用 1 或者 2 个值的数组。
+            // 此处 1~2 个值的分支仅为优雅地处理异常情况来代替崩溃所作的措施 :(
+            switch (ints.length) {
+                case 0:
+                    return Optional.empty();
+                case 1: {
+                    var albedo = ints[0] / 255F;
+                    return Optional.of(new float[]{albedo, albedo, albedo, 1});
+                }
+                case 2: {
+                    var albedo = ints[0] / 255F;
+                    var alpha = ints[1] / 255F;
+                    return Optional.of(new float[]{albedo, albedo, albedo, alpha});
+                }
+                case 3: {
+                    var r = ints[0] / 255F;
+                    var g = ints[1] / 255F;
+                    var b = ints[2] / 255F;
+                    return Optional.of(new float[]{r, g, b, 1});
+                }
+                default: {
+                    var r = ints[0] / 255F;
+                    var g = ints[1] / 255F;
+                    var b = ints[2] / 255F;
+                    var a = ints[3] / 255F;
+                    return Optional.of(new float[]{r, g, b, a});
+                }
+            }
+        }
+    }
+
+    public float getTracerSizeOverride() {
+        var pd = getPersistentData();
+        return pd.contains(TRACER_SIZE_OVERRIDER_KEY, Tag.TAG_ANY_NUMERIC) ? pd.getFloat(TRACER_SIZE_OVERRIDER_KEY) : 1;
+    }
+
+    @Override
+    public boolean ownedBy(@Nullable Entity entity) {
+        if (entity == null) {
+            return false;
+        }
+        return super.ownedBy(entity);
+    }
+
+    public static class EntityResult {
+        private final Entity entity;
+        private final Vec3 hitVec;
+        private final boolean headshot;
+
+        public EntityResult(Entity entity, Vec3 hitVec, boolean headshot) {
+            this.entity = entity;
+            this.hitVec = hitVec;
+            this.headshot = headshot;
+        }
+
+        // 子弹命中的实体
+        public Entity getEntity() {
+            return this.entity;
+        }
+
+        // 子弹命中的位置
+        public Vec3 getHitPos() {
+            return this.hitVec;
+        }
+
+        // 是否为爆头
+        public boolean isHeadshot() {
+            return this.headshot;
+        }
+    }
+}
